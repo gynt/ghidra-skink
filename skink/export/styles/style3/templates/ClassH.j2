@@ -34,17 +34,19 @@ class {{ class_name }}
 {#  private: #}
 
   public:
-    {{ class_name }}() {};
-    ~{{ class_name }}() {};
-   
+    {{ default_constructor_declaration }}
+    {{ destructor_declaration }}
+
 
     {% if constructor %}
+    {% if not constructor.converted %}
     // Constructor
-    {{ constructor.returnType }} {{ constructor.name }}({{ constructor.parameters | join(', ') }});
+    {% endif %}
+    {{ constructor.declaration }}
     {% endif %}
 
     {% for method in methods %}
-    {{ method.returnType }} {{ method.name }}({{ method.parameters | join(', ') }});
+    {{ method.declaration }}
     {% endfor %}
   
 };

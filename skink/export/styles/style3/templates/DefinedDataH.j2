@@ -9,7 +9,7 @@
 {{ includes(include_paths) }}
 
 // GLOBAL: {{ context.reccmp_binary }} {{ '0x%08X' % address }}
-// StructResolver::Instance<{{ full_type_name }},{{ address }}>::instance
+// StructResolver::{{ 'ConstructedInstance' if constructed_instance else 'Instance' }}<{{ full_type_name }},{{ address }}>::instance
 
 {% call wrap_namespaces(ns) -%}
 {{ usings(using_paths) }}
@@ -17,3 +17,11 @@ MACRO_STRUCT_RESOLVER({{ type_name }}, false, Address::{{ context.abbreviation }
 {%- endcall %}
 
 MACRO_STRUCT_INSTANCE(Address::{{ context.abbreviation }}_{{ context.hash }}_{{ '0x%08X' % address }});
+{%- if constructed_instance %}
+
+// {{ constructed_instance_comment }}
+{% set addr = 'Address::' + context.abbreviation + '_' + context.hash + '_' + ('0x%08X' % address) -%}
+template <>
+struct StructResolver::Instance<{{ full_type_name }}, {{ addr }}>
+    : StructResolver::ConstructedInstance<{{ full_type_name }}, {{ addr }}> {};
+{%- endif %}

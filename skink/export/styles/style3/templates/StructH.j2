@@ -42,7 +42,15 @@ typedef struct {{ struct_name }}
   }
   
   {% endif %}
-
+{% if lifecycle -%}
+{% if lifecycle.folded_into | length == 2 %}
+  // The original folds these into {{ lifecycle.folded_into[0] }} and {{ lifecycle.folded_into[1] }}, so Ghidra has no
+  // functions in this namespace to generate them from; see {{ struct_name }}/{{ struct_name }}.cpp.
+{%- endif %}
+{%- for declaration in lifecycle.declarations %}
+  {{ declaration }}
+{%- endfor %}
+{%- endif %}
 } {{ struct_name }};
 #pragma pack(pop)
 

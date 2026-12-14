@@ -13,8 +13,10 @@
 {{ usings(using_paths) }}
 
 
-{% if constructor %}
+{% if constructor_comment %}
 // Constructor
+{% endif %}
+{% if constructor %}
 {% set addr = 'Address::' + context.abbreviation + '_' + context.hash + '_' + ('0x%08X' % constructor.address ) %}
 MACRO_FUNCTION_RESOLVER({{ constructor.returnType }} ({{ class_name }}::*)({{ constructor.parameter_types | join(', ') }}), false, {{ addr }}, &{{ class_name }}::{{ constructor.name }}) {{ constructor.name }};
 {% endif %}
