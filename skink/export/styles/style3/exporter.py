@@ -29,6 +29,9 @@ from skink.export.mangler import *
 from skink.export.mangler import _parse_type
 from skink.export.util import *
 from skink.export.mangler.typedefs import COMMON as TYPEDEFS_COMMON
+from skink.architecture.lifecycles import (DEFAULT_DECLARED, DEFAULT_INLINE, DEFAULT_NONE, DEFAULT_UNCHANGED,
+                                           DESTRUCTOR_DECLARED, DESTRUCTOR_INLINE, DESTRUCTOR_MEMBER, DESTRUCTOR_NONE,
+                                           ClassLifecycle, Lifecycles)
 
 from typing import Dict, List, Iterable, Tuple, Any
 
@@ -72,7 +75,17 @@ class Exporter(object):
                inject_forwards_in_files: Dict[str, List[Tuple[str, str]]] = {},
                exclude_files_regex: List[str] = [],
                inject_includes_in_files: Dict[str, List[str]] = {},
-               zap_parameter_indices: Dict[int, Iterable[int]] = {}):
+               zap_parameter_indices: Dict[int, Iterable[int]] = {},
+               lifecycles: Lifecycles | None = None,
+               omit_synthetic_functions: bool = False,
+               constructed_instance_comment: str = "Constructed with arguments; see StructResolver::ConstructedInstance."):
+    """
+    lifecycles: constructors and destructors of classes with global instances (skink.architecture.lifecycles).
+      Their Constructor_* members become real constructors, their destructors real destructors, and globals
+      constructed with arguments are declared as StructResolver::ConstructedInstance.
+    omit_synthetic_functions: also leave the dynamic initializers and atexit destructors the compiler generates
+      out of the namespace headers. Their bodies are never exported.
+    """
     self.template_path = template_path
     self.binary_context = binary_context
     # self.transformation_rules = transformation_rules
@@ -92,6 +105,86 @@ class Exporter(object):
     self.exclude_files_regex: List[re.Pattern] = [re.compile(excl) for excl in exclude_files_regex]
     self.inject_includes_in_files = inject_includes_in_files
     self.zap_parameter_indices = zap_parameter_indices
+    self.lifecycles = lifecycles
+    self.omit_synthetic_functions = omit_synthetic_functions
+    self.constructed_instance_comment = constructed_instance_comment
+
+  # --- constructors and destructors (see skink.architecture.lifecycles) ---
+
+  def _lifecycle(self, namespace: str) -> ClassLifecycle | None:
+    if not self.lifecycles:
+      return None
+    return self.lifecycles.for_class(namespace)
+
+  @staticmethod
+  def _function_address(f: Function) -> int:
+    return f.f.locations[0].physicalLocation.address.absoluteAddress
+
+  @staticmethod
+  def _member_kind(lifecycle: ClassLifecycle | None, address: int) -> str:
+    """'constructor', 'destructor' or 'method'"""
+    if lifecycle:
+      if address in lifecycle.constructors:
+        return "constructor"
+      if address == lifecycle.destructor_member:
+        return "destructor"
+    return "method"
+
+  @staticmethod
+  def _member_declaration(class_name: str, kind: str, return_type: str, name: str, parameters: List[str]) -> str:
+    if kind == "constructor":
+      explicit = "explicit " if len(parameters) == 1 and parameters[0] != "..." else ""
+      return f"{explicit}{class_name}({', '.join(parameters)});"
+    if kind == "destructor":
+      return f"~{class_name}();"
+    return f"{return_type} {name}({', '.join(parameters)});"
+
+  @staticmethod
+  def _default_constructor_declaration(class_name: str, lifecycle: ClassLifecycle | None) -> str:
+    if not lifecycle or lifecycle.default_constructor == DEFAULT_UNCHANGED:
+      return f"{class_name}() {{}};"
+    return {
+      DEFAULT_NONE: "",
+      DEFAULT_INLINE: f"{class_name}() {{}}",
+      DEFAULT_DECLARED: f"{class_name}();",
+    }[lifecycle.default_constructor]
+
+  @staticmethod
+  def _destructor_declaration(class_name: str, lifecycle: ClassLifecycle | None) -> str:
+    if not lifecycle or not lifecycle.is_converted():
+      return f"~{class_name}() {{}};"
+    return {
+      DESTRUCTOR_NONE: "",
+      DESTRUCTOR_MEMBER: "",
+      DESTRUCTOR_INLINE: f"~{class_name}() {{}}",
+      DESTRUCTOR_DECLARED: f"~{class_name}();",
+    }[lifecycle.destructor]
+
+  def _body_functions(self, c: Class) -> List[Function]:
+    """The members to write bodies for: the methods, and the constructor once it is a real one."""
+    funcs = list(c.functions(self.esci))
+    if c.constructor and c.constructor not in funcs         and self._member_kind(self._lifecycle(c.ns), self._function_address(c.constructor)) == "constructor":
+      funcs.insert(0, c.constructor)
+    return funcs
+
+  def _struct_lifecycle(self, s: Struct) -> Dict[str, Any] | None:
+    """
+    The constructor and destructor declarations of a struct without functions in Ghidra: a class whose empty
+    constructor and destructor the original linker folded into other functions.
+    """
+    p = s.s.properties.additionalProperties
+    lifecycle = self._lifecycle("::".join([x for x in p.location.split("/") if x] + [p.name]))
+    if not lifecycle:
+      return None
+    name = sanitize_name(s.name)
+    declarations = [d for d in (self._default_constructor_declaration(name, lifecycle),
+                                self._destructor_declaration(name, lifecycle)) if d]
+    names = self.lifecycles.function_names if self.lifecycles else {}
+    folded = [names[a] for a in (lifecycle.constructor_folded_into, lifecycle.destructor_folded_into) if a in names]
+    return {"declarations": declarations, "folded_into": folded}
+
+  def _is_synthetic(self, f: Function) -> bool:
+    return bool(self.lifecycles) and self._function_address(f) in self.lifecycles.synthetic_functions  # type: ignore
 
   def export_addresses(self, objects: Iterable[BasicResult], ignore_switch_data = True, filter_labelled = False, include_address = lambda addr: True):
     if self.template_path != DEFAULT_TEMPLATE_PATH:
@@ -207,12 +300,29 @@ class Exporter(object):
         for forwards, _ in self.inject_forwards_in_files[dst]:
           usings.remove(forwards)
 
+      lifecycle = self._lifecycle(c.ns)
+
       methods = [{
-        "returnType": f.return_type(ctx=self.esci)[0], 
+        "returnType": f.return_type(ctx=self.esci)[0],
         "name": sanitize_name(f.name.split("::")[-1]), # split if necessary (mistake in export)
         "parameters": [f"{type_name} {sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)] + (["..."] * f.has_varargs()),
         "address": f.f.locations[0].physicalLocation.address.absoluteAddress,
       } for f in c.functions(self.esci)]
+      for m in methods:
+        m["declaration"] = self._member_declaration(c.name, self._member_kind(lifecycle, m["address"]),
+                                                    m["returnType"], m["name"], m["parameters"])
+
+      constructor = None
+      if c.constructor:
+        constructor = {
+          "returnType": c.constructor.f.properties.additionalProperties.ret.typeName,
+          "name": sanitize_name(c.constructor.name.split("::")[-1]), # split if necessary (mistake in export)
+          "parameters": [f"{param.typeName} {sanitize_name(param.name)}" for param in c.constructor.f.properties.additionalProperties.params if param.name != "this"],
+        }
+        kind = self._member_kind(lifecycle, self._function_address(c.constructor))
+        constructor["converted"] = kind != "method"
+        constructor["declaration"] = self._member_declaration(c.name, kind, constructor["returnType"],
+                                                              constructor["name"], constructor["parameters"])
 
       fields =  list({"string": s, "offset": o, "length": l} for s, o, l in c.structure.export_field_declarations_with_offsets_and_lengths(self.esci))
 
@@ -226,11 +336,9 @@ class Exporter(object):
         "fields": fields,
         "class_size": c.structure.s.properties.additionalProperties.size,
         "methods": methods,
-        "constructor": {
-          "returnType": c.constructor.f.properties.additionalProperties.ret.typeName, 
-          "name": sanitize_name(c.constructor.name.split("::")[-1]), # split if necessary (mistake in export)
-          "parameters": [f"{param.typeName} {sanitize_name(param.name)}" for param in c.constructor.f.properties.additionalProperties.params if param.name != "this"],
-        } if c.constructor else None,
+        "constructor": constructor,
+        "default_constructor_declaration": self._default_constructor_declaration(c.name, lifecycle),
+        "destructor_declaration": self._destructor_declaration(c.name, lifecycle),
         "expose_original_methods": self.expose_original_methods,
         "is_singleton": c.singleton != None,
         "singleton_name": f"DAT_{c.name}", # TODO: probably almost always correct?
@@ -259,13 +367,15 @@ class Exporter(object):
       dst = f"{c.location(ctx=self.esci)}/{c.name}.cpp"
       includes += self._inject_includes(includes, dst)
 
+      lifecycle = self._lifecycle(c.ns)
       methods = [{
         "returnType": f.return_type(ctx=self.esci)[0], 
         "name": sanitize_name(f.name.split("::")[-1]), # split if necessary (mistake in export)
         "parameters": [f"{type_name} {sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)] + (["..."] * f.has_varargs()),
         "parameter_names": [f"{sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)] + (["..."] * f.has_varargs()),
         "address": f.f.locations[0].physicalLocation.address.absoluteAddress,
-      } for f in c.functions(self.esci)]
+        "kind": self._member_kind(lifecycle, self._function_address(f)),
+      } for f in self._body_functions(c)]
 
       contents = template.render({
         "context": self.binary_context,
@@ -304,6 +414,7 @@ class Exporter(object):
         "parameters": [f"{type_name} {sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)],
         "parameter_names": [f"{sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)],
         "address": f.f.locations[0].physicalLocation.address.absoluteAddress,
+        "kind": self._member_kind(self._lifecycle(c.ns), self._function_address(f)),
       }]
 
       contents = template.render({
@@ -337,9 +448,15 @@ class Exporter(object):
       dst = f"{c.location(ctx=self.esci)}/{c.name}.func.hpp"
       includes += self._inject_includes(includes, dst)
       
+      lifecycle = self._lifecycle(c.ns)
       funcs = list(c.functions(self.esci))
       if c.constructor and self.esci.class_rules.export_constructor:
         funcs.append(c.constructor)
+      # a constructor or destructor has no address to take, so no resolver
+      funcs = [f for f in funcs if self._member_kind(lifecycle, self._function_address(f)) == "method"]
+      ctor = c.constructor
+      if ctor and self._member_kind(lifecycle, self._function_address(ctor)) != "method":
+        ctor = None
 
       methods = [{
         "returnType": f.return_type(ctx=self.esci)[0], 
@@ -359,13 +476,15 @@ class Exporter(object):
         "class_size": c.structure.s.properties.additionalProperties.size,
         "methods": methods,
         "constructor": {
-          "returnType": c.constructor.f.properties.additionalProperties.ret.typeName, 
-          "name": sanitize_name(c.constructor.name.split("::")[-1]), # split if necessary (mistake in export)
-          "parameters": [f"{param.typeName} {sanitize_name(param.name)}" for param in c.constructor.f.properties.additionalProperties.params if param.name != "this"],
-          "parameter_names": [f"{sanitize_name(name)}" for type_name, name in c.constructor.parameters(ctx=self.esci)],
-          "parameter_types": [f"{type_name}" for type_name, name in c.constructor.parameters(ctx=self.esci)] + (["..."] * c.constructor.has_varargs()),
-          "address": c.constructor.f.locations[0].physicalLocation.address.absoluteAddress,
-        } if c.constructor else None,
+          "returnType": ctor.f.properties.additionalProperties.ret.typeName,
+          "name": sanitize_name(ctor.name.split("::")[-1]), # split if necessary (mistake in export)
+          "parameters": [f"{param.typeName} {sanitize_name(param.name)}" for param in ctor.f.properties.additionalProperties.params if param.name != "this"],
+          "parameter_names": [f"{sanitize_name(name)}" for type_name, name in ctor.parameters(ctx=self.esci)],
+          "parameter_types": [f"{type_name}" for type_name, name in ctor.parameters(ctx=self.esci)] + (["..."] * ctor.has_varargs()),
+          "address": ctor.f.locations[0].physicalLocation.address.absoluteAddress,
+        } if ctor else None,
+        # kept above the other resolvers when the constructor became a real one, as the headers always had it
+        "constructor_comment": c.constructor is not None,
       })
 
       return ExportContents(path=dst, contents=contents, no_touch=False)
@@ -394,7 +513,7 @@ class Exporter(object):
       return [
         self.export_class_header(c),
         self.export_class_header_funcfile(c),
-        *[self.export_class_body_method(c, f) for f in c.functions(self.esci)],
+        *[self.export_class_body_method(c, f) for f in self._body_functions(c)],
       ] + forwards
     return [
       self.export_class_header(c),
@@ -426,6 +545,7 @@ class Exporter(object):
         "struct_name": sanitize_name(s.name),
         "struct_size": s.s.properties.additionalProperties.size,
         "fields": fields,
+        "lifecycle": self._struct_lifecycle(s),
       })
     
       return ExportContents(path=dst, contents=contents)
@@ -839,6 +959,10 @@ class Exporter(object):
     dst = f"{ns.location(ctx=self.esci)}.hpp"
     if self.is_excluded_file(dst):
       return []
+    # the compiler generates the dynamic initializers and atexit destructors from the globals' definitions
+    bodies = Namespace(ns.ns, [f for f in ns.functions if not self._is_synthetic(f)])
+    if self.omit_synthetic_functions:
+      ns = bodies
     if not export_bodies:
       return [
           self.export_namespaced_functions_header(ns),
@@ -848,12 +972,12 @@ class Exporter(object):
       return [
         self.export_namespaced_functions_header(ns),
         self.export_namespaced_functions_funcfile(ns, reimplementation_unifier),
-        *[self.export_namespaced_function_body(ns, f) for f in ns.functions],
+        *[self.export_namespaced_function_body(ns, f) for f in bodies.functions],
       ]  
     return [
       self.export_namespaced_functions_header(ns),
       self.export_namespaced_functions_funcfile(ns, reimplementation_unifier),
-      self.export_namespaced_functions_body(ns),
+      self.export_namespaced_functions_body(bodies),
     ]
   
   def export_helpers(self, dst_folder: str = "precomp"):
@@ -913,6 +1037,8 @@ class Exporter(object):
         # "create_global_annotation_helper": len(includes) > 0,
         "address": address,
         "context": self.binary_context,
+        "constructed_instance": bool(self.lifecycles) and address in self.lifecycles.constructed_instances, # type: ignore
+        "constructed_instance_comment": self.constructed_instance_comment,
       })
     
       return ExportContents(path=dst, contents=contents)

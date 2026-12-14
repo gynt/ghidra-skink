@@ -14,12 +14,22 @@
 
 {% for method in methods %}
 // FUNCTION: {{ context.reccmp_binary }} {{ '0x%08X' % method.address }}
+{% set addr = 'Address::' + context.abbreviation + '_' + context.hash + '_' + ('0x%08X' % method.address ) -%}
+{%- set all_parameters = [class_name + " * _this"] + method.parameters -%}
+{%- set all_parameter_names = ["this"] + method.parameter_names -%}
+{% if method.kind == "constructor" %}
+{{ class_name }}::{{ class_name }}({{ method.parameters | join(', ') }}) {
+  (({{ method.returnType }} (__thiscall * const)({{ all_parameters | join(', ') }})) {{ addr }})({{ all_parameter_names | join(', ') }});
+}
+{% elif method.kind == "destructor" %}
+{{ class_name }}::~{{ class_name }}() {
+  ((void (__thiscall * const)({{ class_name }} * _this)) {{ addr }})(this);
+}
+{% else %}
 {{ method.returnType }} {{ class_name }}::{{ method.name }}({{ method.parameters | join(', ') }}) {
-  {% set addr = 'Address::' + context.abbreviation + '_' + context.hash + '_' + ('0x%08X' % method.address ) -%}
-  {%- set all_parameters = [class_name + " * _this"] + method.parameters -%}
-  {%- set all_parameter_names = ["this"] + method.parameter_names -%}
   return (({{ method.returnType }} (__thiscall * const)({{ all_parameters | join(', ') }})) {{ addr }})({{ all_parameter_names | join(', ') }});
 }
+{% endif %}
 {% endfor %}
 
 {%- endcall -%}
