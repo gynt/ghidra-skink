@@ -37,6 +37,7 @@ from typing import Dict, List, Iterable, Tuple, Any
 
 from dataclasses import dataclass, field
 from dataclasses_json import dataclass_json
+import logging
 import re
 import textwrap
 
@@ -66,6 +67,20 @@ class FunctionOverride:
 
 
 @dataclass
+class SizeExpression:
+  """The bounds of an array or the value of an enum constant, where a build option decides it."""
+  original: str | int  # what Ghidra has, e.g. "[9][400]" for an array, 399 for an enum constant
+  expression: str  # what to write instead, e.g. "[9][MAP_SIZE]", "MAP_SIZE - 1"
+
+
+@dataclass
+class VariableSize:
+  """A type whose size depends on a build option, because it holds an array or another type that does."""
+  unless: str  # when the size is not the one Ghidra has, e.g. "MAP_SIZE != 400"
+  note: str = ""  # follows the size in the comment above the type, e.g. "with the original's MAP_SIZE"
+
+
+@dataclass
 class BinaryContext:
   hash: str = "HASH"
   abbreviation: str = "ABBREV"
@@ -92,7 +107,10 @@ class Exporter(object):
                const_globals: Callable[[int], bool] = lambda address: False,
                aggregate_classes: Dict[str, str] = {},
                function_overrides: Dict[int, FunctionOverride] = {},
-               omit_varargs: Callable[[Function], bool] = lambda f: False):
+               omit_varargs: Callable[[Function], bool] = lambda f: False,
+               array_bounds: Dict[str, SizeExpression] = {},
+               enum_values: Dict[str, SizeExpression] = {},
+               variable_sizes: Dict[str, VariableSize] = {}):
     """
     lifecycles: constructors and destructors of classes with global instances (skink.architecture.lifecycles).
       Their Constructor_* members become real constructors, their destructors real destructors, and globals
@@ -107,6 +125,14 @@ class Exporter(object):
       in the program ("_HoldStrong::UI::MenuItem"), with a comment that says why ("" for none).
     function_overrides: additions to the declarations of functions in namespaces, by address.
     omit_varargs: tells for a function in a namespace whether to leave out the "..." Ghidra has in its signature.
+    array_bounds: expressions for the bounds of array fields, by the path of the field in the program
+      ("_HoldStrong::Map::TileMapState::GfxLayer"). The padding skink adds has a path as well ("...::padding_0xb").
+    enum_values: expressions for enum constants, by path ("_HoldStrong::Map::MapConstants::MC_MAP_XY_LIMIT").
+    variable_sizes: the classes, structs and unions that do not always have the size Ghidra has, by path. Their size
+      is only asserted when they do.
+    The headers have to get the macros in these expressions from elsewhere, such as a precompiled header or
+    inject_includes_in_files. An expression is only used while Ghidra still has the original it replaces, and
+    unused_size_expressions() lists the paths that were never used.
     """
     self.template_path = template_path
     self.binary_context = binary_context
@@ -135,6 +161,10 @@ class Exporter(object):
     self.aggregate_classes = aggregate_classes
     self.function_overrides = function_overrides
     self.omit_varargs = omit_varargs
+    self.array_bounds = array_bounds
+    self.enum_values = enum_values
+    self.variable_sizes = variable_sizes
+    self._used_size_expressions: set[str] = set()
 
   # --- constructors and destructors (see skink.architecture.lifecycles) ---
 
@@ -202,7 +232,7 @@ class Exporter(object):
     constructor and destructor the original linker folded into other functions.
     """
     p = s.s.properties.additionalProperties
-    lifecycle = self._lifecycle("::".join([x for x in p.location.split("/") if x] + [p.name]))
+    lifecycle = self._lifecycle(self._type_path(p))
     if not lifecycle or lifecycle.without_initializer:
       return None
     name = sanitize_name(s.name)
@@ -226,6 +256,53 @@ class Exporter(object):
     base, bracket, bounds = type_name.partition("[")
     const = " const" if self.const_globals(address) else ""
     return f"{base.strip()}{const} {name}{bracket}{bounds}"
+
+  # --- sizes that depend on a build option ---
+
+  @staticmethod
+  def _type_path(properties: Any) -> str:
+    return "::".join([x for x in properties.location.split("/") if x] + [properties.name])
+
+  def _size_expression(self, expressions: Dict[str, SizeExpression], path: str, value: str | int) -> str | None:
+    e = expressions.get(path)
+    if not e:
+      return None
+    if e.original != value:
+      logging.warning(f"{path} is {value} instead of {e.original}, so its expression is not used: {e.expression}")
+      return None
+    self._used_size_expressions.add(path)
+    return e.expression
+
+  def _fields(self, s: Struct | Union) -> List[Dict[str, Any]]:
+    path = self._type_path(s.s.properties.additionalProperties)
+    fields = []
+    for declaration, offset, length in s.export_field_declarations_with_offsets_and_lengths(self.esci):
+      array = re.fullmatch(r"(.*?(\w+))((?:\[\d+\])+)", declaration)
+      if array:
+        bounds = self._size_expression(self.array_bounds, f"{path}::{array[2]}", array[3])
+        declaration = array[1] + (bounds or array[3])
+      fields.append({"string": declaration, "offset": offset, "length": length})
+    return fields
+
+  def _enum_fields(self, e: Enum) -> List[Dict[str, Any]]:
+    p = e.er.properties.additionalProperties
+    path = self._type_path(p)
+    return [{"name": sanitize_name(key), "value": value,
+             "expression": self._size_expression(self.enum_values, f"{path}::{key}", value)}
+            for key, value in p.constants.items()]
+
+  def _variable_size(self, s: Struct | Union) -> Dict[str, str]:
+    path = self._type_path(s.s.properties.additionalProperties)
+    variable = self.variable_sizes.get(path)
+    if not variable:
+      return {"size_guard": "", "size_note": ""}
+    self._used_size_expressions.add(path)
+    return {"size_guard": f"{variable.unless} || ", "size_note": f" {variable.note}".rstrip()}
+
+  def unused_size_expressions(self) -> List[str]:
+    """The paths in array_bounds, enum_values and variable_sizes that no exported header has used."""
+    paths = self.array_bounds.keys() | self.enum_values.keys() | self.variable_sizes.keys()
+    return sorted(paths - self._used_size_expressions)
 
   def _is_synthetic(self, f: Function) -> bool:
     return bool(self.lifecycles) and self._function_address(f) in self.lifecycles.synthetic_functions  # type: ignore
@@ -368,7 +445,7 @@ class Exporter(object):
         constructor["declaration"] = self._member_declaration(c.name, kind, constructor["returnType"],
                                                               constructor["name"], constructor["parameters"])
 
-      fields =  list({"string": s, "offset": o, "length": l} for s, o, l in c.structure.export_field_declarations_with_offsets_and_lengths(self.esci))
+      fields = self._fields(c.structure)
 
       contents = template.render({
         "use_pch": False,
@@ -379,6 +456,7 @@ class Exporter(object):
         "struct_name": f"{c.name}",
         "fields": fields,
         "class_size": c.structure.s.properties.additionalProperties.size,
+        **self._variable_size(c.structure),
         "methods": methods,
         "constructor": constructor,
         "default_constructor_declaration": self._default_constructor_declaration(c.name, lifecycle),
@@ -582,7 +660,7 @@ class Exporter(object):
       includes = OrderedSet(s.includes(self.esci))
       includes += self._inject_includes(includes, dst)
 
-      fields =  list({"string": s, "offset": o, "length": l} for s, o, l in s.export_field_declarations_with_offsets_and_lengths(self.esci))
+      fields = self._fields(s)
       
       contents = template.render({
         "use_pch": False,
@@ -591,6 +669,7 @@ class Exporter(object):
         "namespace_path": s.namespace(ctx=self.esci),
         "struct_name": sanitize_name(s.name),
         "struct_size": s.s.properties.additionalProperties.size,
+        **self._variable_size(s),
         "fields": fields,
         "lifecycle": self._struct_lifecycle(s),
       })
@@ -610,7 +689,7 @@ class Exporter(object):
       dst = f"{s.location(ctx=self.esci)}/{s.name}.hpp"
       includes += self._inject_includes(includes, dst)
 
-      fields =  list({"string": s, "offset": o, "length": l} for s, o, l in s.export_field_declarations_with_offsets_and_lengths(self.esci))
+      fields = self._fields(s)
       
       contents = template.render({
         "use_pch": False,
@@ -619,6 +698,7 @@ class Exporter(object):
         "namespace_path": s.namespace(ctx=self.esci),
         "struct_name": sanitize_name(s.name),
         "struct_size": s.s.properties.additionalProperties.size,
+        **self._variable_size(s),
         "fields": fields,
         "is_singleton": True,
         "singleton_name": f"DAT_{s.name}", # TODO: probably almost always correct?
@@ -645,7 +725,7 @@ class Exporter(object):
 
       includes += self._inject_includes(includes, dst)
 
-      fields =  list({"string": s, "offset": o, "length": l} for s, o, l in u.export_field_declarations_with_offsets_and_lengths(self.esci))
+      fields = self._fields(u)
       
       contents = template.render({
         "use_pch": False,
@@ -654,6 +734,7 @@ class Exporter(object):
         "namespace_path": u.namespace(ctx=self.esci),
         "union_name": sanitize_name(u.name),
         "union_size": u.s.properties.additionalProperties.size,
+        **self._variable_size(u),
         "fields": fields,
       })
     
@@ -672,7 +753,7 @@ class Exporter(object):
 
       namespace_path = e.namespace(ctx=self.esci)
 
-      fields = [{"name": sanitize_name(key), "value": value} for key, value in e.er.properties.additionalProperties.constants.items()]
+      fields = self._enum_fields(e)
       name = e.er.properties.additionalProperties.name
       type = e.er.properties.additionalProperties.base
       contents = template1.render({
@@ -739,7 +820,7 @@ class Exporter(object):
 
       namespace_path = e.namespace(ctx=self.esci)
 
-      fields = [{"name": sanitize_name(key), "value": value} for key, value in e.er.properties.additionalProperties.constants.items()]
+      fields = self._enum_fields(e)
       name = e.er.properties.additionalProperties.name
       type = e.er.properties.additionalProperties.base
       size = e.er.properties.additionalProperties.size

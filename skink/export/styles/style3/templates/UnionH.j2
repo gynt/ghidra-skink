@@ -16,7 +16,7 @@
 {{ usings(using_paths) }}
 
 #pragma pack(push, 1)
-// SIZE: {{ "0x%08X" % union_size }}
+// SIZE: {{ "0x%08X" % union_size }}{{ size_note }}
 typedef union {{ union_name }}
 {
   
@@ -27,6 +27,6 @@ typedef union {{ union_name }}
 } {{ union_name }};
 #pragma pack(pop)
 
-static_assert_cpp98_obj(sizeof({{ union_name }}) == {{ union_size }}, {{ union_name }});
+static_assert_cpp98_obj({{ size_guard }}sizeof({{ union_name }}) == {{ union_size }}, {{ union_name }});
 
 {%- endcall -%}

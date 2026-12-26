@@ -17,7 +17,7 @@ private:
   enum _{{ name }} { 
     {# _Mon, _Tues, _Wed, _Thurs, _Fri, _Sat, _Sun #}
     {% for field in fields -%}
-    _{{ field.name }} = {{ field.value }}{{ ',' if not loop.last }} // {{ '0x%08X' % field.value }}
+    _{{ field.name }} = {{ field.expression or field.value }}{{ ',' if not loop.last }} // {{ '0x%08X' % field.value }}
     {% endfor %}
   };
   {{ type }} const _value;
