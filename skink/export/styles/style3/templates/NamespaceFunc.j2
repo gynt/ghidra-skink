@@ -14,6 +14,7 @@
 
 {{ includes(include_paths) }}
 
+{%- if resolvers -%}
 {%- call wrap_namespaces(nsf) -%}
 
 {{ usings(using_paths) }}
@@ -24,4 +25,5 @@ MACRO_FUNCTION_RESOLVER({{ function.returnType }} ({{ function.callingConvention
 {% endfor %}
 
 {% endcall %}
+{%- endif %}
 

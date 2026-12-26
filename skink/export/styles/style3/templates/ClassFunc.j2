@@ -8,6 +8,7 @@
 
 {{ includes(include_paths) }}
 
+{%- if resolvers -%}
 {%- call wrap_namespaces(ns) -%}
 
 {{ usings(using_paths) }}
@@ -27,3 +28,4 @@ MACRO_FUNCTION_RESOLVER({{ method.returnType }} ({{ class_name }}::*)({{ method.
 {% endfor %}
 
 {%- endcall -%}
+{%- endif %}

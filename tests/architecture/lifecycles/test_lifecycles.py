@@ -107,3 +107,19 @@ def test_globals_disagreeing_about_the_destructor_are_skipped():
     StaticInitializer(address=0xa1, global_address=0x1010, constructor=0x100),
   ])
   assert lc.for_class("Game::Menu") is None
+
+
+def test_global_without_initializer_has_no_destructor():
+  init = StaticInitializer(address=0xa0, global_address=0x1000, constructor=0x100)
+  broken = StaticInitializer(address=0xb5, global_address=0x6000, constructor=None,
+                             atexit=AtexitStub(address=0xc5, kind=STUB_BODY))
+  types = ["Game::Menu", "Game::Broken", "Game::Plain"]
+  lc = build_lifecycles([init, broken], GLOBALS.get, FUNCTIONS.get, global_types=types)
+  assert lc.for_class("Game::Plain").without_initializer
+  assert not lc.for_class("Game::Menu").without_initializer
+  # skipped, but it has an initializer
+  assert lc.for_class("Game::Broken") is None
+
+
+def test_no_initializers_found_says_nothing_about_destructors():
+  assert build_lifecycles([], GLOBALS.get, FUNCTIONS.get, global_types=["Game::Plain"]).classes == {}
