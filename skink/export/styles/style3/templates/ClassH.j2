@@ -17,7 +17,7 @@
 
 #pragma pack(push, 1)
 
-// SIZE: {{ "0x%08X" % class_size }}
+// SIZE: {{ "0x%08X" % class_size }}{{ size_note }}
 class {{ class_name }}
 {
   public:
@@ -57,7 +57,7 @@ class {{ class_name }}
   
 };
 
-static_assert_cpp98_obj(sizeof({{ class_name }}) == {{ class_size }}, {{ class_name }});
+static_assert_cpp98_obj({{ size_guard }}sizeof({{ class_name }}) == {{ class_size }}, {{ class_name }});
 
 #pragma pack(pop)
 
