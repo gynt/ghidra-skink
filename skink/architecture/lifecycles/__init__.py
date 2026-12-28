@@ -69,6 +69,9 @@ class ClassLifecycle:
   # what the original linker folded an empty out-of-line constructor or destructor into
   constructor_folded_into: int | None = None
   destructor_folded_into: int | None = None
+  # The class has a global instance, but the program no dynamic initializer for it. So it has no destructor: even an
+  # empty one would be registered with atexit, by an initializer. The constructor, if any, is empty and inline.
+  without_initializer: bool = False
 
   @property
   def name(self) -> str:
@@ -108,12 +111,15 @@ def build_lifecycles(initializers: Iterable[StaticInitializer],
                      global_type: Callable[[int], str | None],
                      function_namespace: Callable[[int], str | None],
                      embedded_types: Set[str] = set(),
-                     function_name: Callable[[int], str | None] = lambda address: None) -> Lifecycles:
+                     function_name: Callable[[int], str | None] = lambda address: None,
+                     global_types: Iterable[str] = ()) -> Lifecycles:
   """
   global_type(address): the namespace path of the class a global is an instance of, or None
   function_namespace(address): the namespace path of a function
   embedded_types: namespace paths of classes held by value in another struct; those keep an empty default constructor
   function_name(address): a short name of a function, for comments about folded functions
+  global_types: namespace paths of the classes with a global instance. Those no initializer builds have no destructor.
+    Ignored when there are no initializers at all: then they were not found, rather than absent.
   """
   by_class: Dict[str, List[StaticInitializer]] = {}
   for init in initializers:
@@ -144,6 +150,9 @@ def build_lifecycles(initializers: Iterable[StaticInitializer],
         name = function_name(address)
         if name:
           result.function_names[address] = name
+  if by_class:
+    for cls in sorted(set(global_types) - by_class.keys()):
+      result.classes[cls] = ClassLifecycle(namespace=cls, without_initializer=True)
   return result
 
 
@@ -251,4 +260,7 @@ def build_lifecycles_from_project(initializers: Iterable[StaticInitializer], pro
       if t is not None and t.kind == "struct":
         embedded.add(_location_to_namespace(t.location, t.name))
 
-  return build_lifecycles(initializers, global_type, function_namespace, embedded, function_name)
+  types = (global_type(address) for address in list(project.db_defineddata) if isinstance(address, int))
+  global_types = {t for t in types if t}
+
+  return build_lifecycles(initializers, global_type, function_namespace, embedded, function_name, global_types)

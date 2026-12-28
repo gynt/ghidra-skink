@@ -9,6 +9,14 @@
 {{ includes(include_paths) }}
 
 // GLOBAL: {{ context.reccmp_binary }} {{ '0x%08X' % address }}
+{% if not resolvers -%}
+// {{ namespace_path }}::{{ name }}
+
+{% call wrap_namespaces(ns) -%}
+{{ usings(using_paths) }}
+extern {{ declaration }};
+{%- endcall %}
+{%- else -%}
 // StructResolver::{{ 'ConstructedInstance' if constructed_instance else 'Instance' }}<{{ full_type_name }},{{ address }}>::instance
 
 {% call wrap_namespaces(ns) -%}
@@ -24,4 +32,5 @@ MACRO_STRUCT_INSTANCE(Address::{{ context.abbreviation }}_{{ context.hash }}_{{ 
 template <>
 struct StructResolver::Instance<{{ full_type_name }}, {{ addr }}>
     : StructResolver::ConstructedInstance<{{ full_type_name }}, {{ addr }}> {};
+{%- endif %}
 {%- endif %}

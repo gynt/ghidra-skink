@@ -24,6 +24,11 @@ class {{ class_name }}
     {% for field in fields -%}
     {{ field.string }}; // {{ '0x%08X' % field.offset }} length: {{ field.length }}
     {% endfor %}  
+{% if is_aggregate %}
+{%- for line in aggregate_comment %}
+    // {{ line }}
+{%- endfor %}
+{% else %}
   private:
     {{ class_name }}({{ class_name }} const&);
     void operator=({{ class_name }} const&);
@@ -36,6 +41,7 @@ class {{ class_name }}
   public:
     {{ default_constructor_declaration }}
     {{ destructor_declaration }}
+{% endif %}
 
 
     {% if constructor %}

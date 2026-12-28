@@ -17,7 +17,7 @@
 {{ usings(using_paths) }}
 
 {% for function in functions %}
-{{ function.returnType }} {{ function.callingConvention }} {{ function.name }} ({{ function.parameters | join(', ') if function.parameters else '' }});
+{{ function.prefix }}{{ function.returnType }} {{ function.callingConvention }} {{ function.name }} ({{ function.parameters | join(', ') if function.parameters else '' }}){{ function.suffix }};
 {% endfor %}
 
 {% endcall %}

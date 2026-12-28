@@ -35,9 +35,10 @@ from skink.architecture.lifecycles import (DEFAULT_DECLARED, DEFAULT_INLINE, DEF
 
 from typing import Dict, List, Iterable, Tuple, Any
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dataclasses_json import dataclass_json
 import re
+import textwrap
 
 DEFAULT_TEMPLATE_PATH = "skink.export.styles.style3.templates"
 EXPORT_SETTINGS_CLASS_INCLUDE: Context = DEFAULT.copy() # type: ignore
@@ -54,6 +55,14 @@ EXPORT_SETTINGS_CLASS_INCLUDE.class_rules.class_as_namespace = False
 
 # EXPORT_SETTINGS_CLASS_SHIM_FILENAME: Context = DEFAULT.copy() # type: ignore
 # EXPORT_SETTINGS_CLASS_SHIM_FILENAME.class_rules.suffix = "_"
+
+
+@dataclass
+class FunctionOverride:
+  """What a function signature in Ghidra cannot express, for a function in a namespace."""
+  prefix: str = ""  # in front of the return type, e.g. "__declspec(noreturn)"
+  suffix: str = ""  # behind the parameters, e.g. "throw()"
+  parameter_types: Dict[int, str] = field(default_factory=dict)  # by parameter index, e.g. {0: "GUID const*"}
 
 
 @dataclass
@@ -78,13 +87,26 @@ class Exporter(object):
                zap_parameter_indices: Dict[int, Iterable[int]] = {},
                lifecycles: Lifecycles | None = None,
                omit_synthetic_functions: bool = False,
-               constructed_instance_comment: str = "Constructed with arguments; see StructResolver::ConstructedInstance."):
+               constructed_instance_comment: str = "Constructed with arguments; see StructResolver::ConstructedInstance.",
+               resolvers: bool = True,
+               const_globals: Callable[[int], bool] = lambda address: False,
+               aggregate_classes: Dict[str, str] = {},
+               function_overrides: Dict[int, FunctionOverride] = {},
+               omit_varargs: Callable[[Function], bool] = lambda f: False):
     """
     lifecycles: constructors and destructors of classes with global instances (skink.architecture.lifecycles).
       Their Constructor_* members become real constructors, their destructors real destructors, and globals
       constructed with arguments are declared as StructResolver::ConstructedInstance.
     omit_synthetic_functions: also leave the dynamic initializers and atexit destructors the compiler generates
       out of the namespace headers. Their bodies are never exported.
+    resolvers: declare globals as struct resolvers, and functions in the .func.hpp files as function resolvers.
+      When False, globals are plain extern declarations and the .func.hpp files hold only their includes.
+    const_globals: tells for an address whether the global there is const, e.g. because it lies in a read-only section.
+      Only used without resolvers.
+    aggregate_classes: classes to declare without constructors, destructor and assignment operator, by namespace path
+      in the program ("_HoldStrong::UI::MenuItem"), with a comment that says why ("" for none).
+    function_overrides: additions to the declarations of functions in namespaces, by address.
+    omit_varargs: tells for a function in a namespace whether to leave out the "..." Ghidra has in its signature.
     """
     self.template_path = template_path
     self.binary_context = binary_context
@@ -108,6 +130,11 @@ class Exporter(object):
     self.lifecycles = lifecycles
     self.omit_synthetic_functions = omit_synthetic_functions
     self.constructed_instance_comment = constructed_instance_comment
+    self.resolvers = resolvers
+    self.const_globals = const_globals
+    self.aggregate_classes = aggregate_classes
+    self.function_overrides = function_overrides
+    self.omit_varargs = omit_varargs
 
   # --- constructors and destructors (see skink.architecture.lifecycles) ---
 
@@ -151,6 +178,8 @@ class Exporter(object):
 
   @staticmethod
   def _destructor_declaration(class_name: str, lifecycle: ClassLifecycle | None) -> str:
+    if lifecycle and lifecycle.without_initializer:
+      return ""
     if not lifecycle or not lifecycle.is_converted():
       return f"~{class_name}() {{}};"
     return {
@@ -174,7 +203,7 @@ class Exporter(object):
     """
     p = s.s.properties.additionalProperties
     lifecycle = self._lifecycle("::".join([x for x in p.location.split("/") if x] + [p.name]))
-    if not lifecycle:
+    if not lifecycle or lifecycle.without_initializer:
       return None
     name = sanitize_name(s.name)
     declarations = [d for d in (self._default_constructor_declaration(name, lifecycle),
@@ -182,6 +211,21 @@ class Exporter(object):
     names = self.lifecycles.function_names if self.lifecycles else {}
     folded = [names[a] for a in (lifecycle.constructor_folded_into, lifecycle.destructor_folded_into) if a in names]
     return {"declarations": declarations, "folded_into": folded}
+
+  def _function_override(self, f: Function) -> FunctionOverride:
+    return self.function_overrides.get(self._function_address(f), FunctionOverride())
+
+  def _namespaced_function_parameters(self, f: Function) -> List[str]:
+    types = self._function_override(f).parameter_types
+    varargs = f.has_varargs() and not self.omit_varargs(f)
+    return [f"{types.get(i, type_name)} {sanitize_name(name)}"
+            for i, (type_name, name) in enumerate(f.parameters(ctx=self.esci))] + (["..."] * varargs)
+
+  def _global_declaration(self, address: int, type_name: str, name: str) -> str:
+    """"int[3]" and "x" give "int x[3]"."""
+    base, bracket, bounds = type_name.partition("[")
+    const = " const" if self.const_globals(address) else ""
+    return f"{base.strip()}{const} {name}{bracket}{bounds}"
 
   def _is_synthetic(self, f: Function) -> bool:
     return bool(self.lifecycles) and self._function_address(f) in self.lifecycles.synthetic_functions  # type: ignore
@@ -339,6 +383,8 @@ class Exporter(object):
         "constructor": constructor,
         "default_constructor_declaration": self._default_constructor_declaration(c.name, lifecycle),
         "destructor_declaration": self._destructor_declaration(c.name, lifecycle),
+        "is_aggregate": c.ns in self.aggregate_classes,
+        "aggregate_comment": textwrap.wrap(self.aggregate_classes.get(c.ns, ""), 102),
         "expose_original_methods": self.expose_original_methods,
         "is_singleton": c.singleton != None,
         "singleton_name": f"DAT_{c.name}", # TODO: probably almost always correct?
@@ -471,6 +517,7 @@ class Exporter(object):
         "context": self.binary_context,
         "include_paths": sorted(includes) + [f"{c.location(ctx=self.esci)}/{c.name}.hpp"],
         "using_paths": sorted(includes),
+        "resolvers": self.resolvers,
         "namespace_path": f"{c.structure.namespace(ctx=self.esci)}::{c.name}_Func",
         "class_name": f"{c.name}",
         "class_size": c.structure.s.properties.additionalProperties.size,
@@ -822,7 +869,9 @@ class Exporter(object):
       functions = [{
         "returnType": f.return_type(ctx=self.esci)[0], 
         "name": sanitize_name(f.name.split("::")[-1]), # split if necessary (mistake in export)
-        "parameters": [f"{type_name} {sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)] + (["..."] * f.has_varargs()),
+        "parameters": self._namespaced_function_parameters(f),
+        "prefix": f"{self._function_override(f).prefix} ".lstrip(),
+        "suffix": f" {self._function_override(f).suffix}".rstrip(),
         "callingConvention": sanitize_calling_convention(f.f.properties.additionalProperties.callingConvention),
         "address": f.f.locations[0].physicalLocation.address.absoluteAddress,
       } for f in ns.functions]
@@ -858,7 +907,7 @@ class Exporter(object):
       functions = [{
         "returnType": f.return_type(ctx=self.esci)[0], 
         "name": sanitize_name(f.name.split("::")[-1]), # split if necessary (mistake in export)
-        "parameters": [f"{type_name} {sanitize_name(name)}" for type_name, name in f.parameters(ctx=self.esci)] + (["..."] * f.has_varargs()),
+        "parameters": self._namespaced_function_parameters(f),
         "callingConvention": sanitize_calling_convention(f.f.properties.additionalProperties.callingConvention),
         "address": f.f.locations[0].physicalLocation.address.absoluteAddress,
         "reimplemented": reimplementation_unifier if reimplementation_unifier else "false",
@@ -866,6 +915,7 @@ class Exporter(object):
 
       contents = template.render({
         "use_pch": False,
+        "resolvers": self.resolvers,
         "context": self.binary_context,
         "include_paths": sorted(includes) + [
           f"{ns.location(ctx=self.esci)}.hpp"
@@ -1033,6 +1083,8 @@ class Exporter(object):
         "namespace_path": namespace,
         "name": name,
         "type_name": type_name,
+        "resolvers": self.resolvers,
+        "declaration": self._global_declaration(address, type_name, name),
         "full_type_name": full_type_name if not enum_type_name_override else enum_type_name_override,
         # "create_global_annotation_helper": len(includes) > 0,
         "address": address,
